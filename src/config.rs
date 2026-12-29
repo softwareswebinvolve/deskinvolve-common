@@ -498,7 +498,7 @@ fn patch(path: PathBuf) -> PathBuf {
 
 impl Config2 {
     fn load() -> Config2 {
-        let mut config = Config::load_::<Config2>("2");
+        let (mut config, may_store) = load_path_or_default::<Config2>(Config::file_("2"));
         let mut store = false;
         if let Some(mut socks) = config.socks {
             let (password, _, store2) =
@@ -511,7 +511,7 @@ impl Config2 {
             decrypt_str_or_original(&config.unlock_pin, PASSWORD_ENC_VERSION);
         config.unlock_pin = unlock_pin;
         store |= store2;
-        if store {
+        if store && may_store {
             config.store();
         }
         config
@@ -717,19 +717,44 @@ fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + D
 pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
     file: PathBuf,
 ) -> T {
-    let cfg = match confy::load_path(&file) {
-        Ok(config) => config,
-        Err(err) => {
-            if let confy::ConfyError::GeneralLoadError(err) = &err {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    return T::default();
-                }
+    load_path_or_default(file).0
+}
+
+/// Also says whether the settings may be written back: not when the file is there but could not be
+/// read, because the defaults would replace the ID, the keys and the permanent password.
+fn load_path_or_default<
+    T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug,
+>(
+    file: PathBuf,
+) -> (T, bool) {
+    // While another process of the app replaces the file, Windows can refuse to open it.
+    const TRIES: u32 = 20;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut tries = 1;
+    loop {
+        let err = match confy::load_path(&file) {
+            Ok(config) => return (config, true),
+            Err(err) => err,
+        };
+        let readable = match &err {
+            confy::ConfyError::GeneralLoadError(err)
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return (T::default(), true);
             }
+            confy::ConfyError::GeneralLoadError(_)
+            | confy::ConfyError::ReadConfigurationFileError(_) => false,
+            // The content is damaged: trying again does not help, and new settings have to be
+            // possible.
+            _ => true,
+        };
+        if readable || tries >= TRIES {
             log::error!("Failed to load config '{}': {}", file.display(), err);
-            T::default()
+            return (T::default(), readable);
         }
-    };
-    cfg
+        tries += 1;
+        std::thread::sleep(PAUSE);
+    }
 }
 
 #[inline]
@@ -769,7 +794,7 @@ impl Config {
     }
 
     fn load() -> Config {
-        let mut config = Config::load_::<Config>("");
+        let (mut config, may_store) = load_path_or_default::<Config>(Self::file_(""));
         let mut store = false;
         if let Err(err) = Self::validate_or_decrypt_permanent_password_storage(&mut config) {
             log::error!("Failed to validate or decrypt permanent password storage: {err}");
@@ -806,7 +831,7 @@ impl Config {
                 }
             }
         }
-        if store {
+        if store && may_store {
             config.store();
         }
         config
@@ -3306,6 +3331,40 @@ pub(crate) mod tests {
 
             assert_eq!(Config::load().enc_id, original_enc_id);
             assert_eq!(Config::get().id, "123456789");
+        });
+    }
+
+    /// Settings that cannot be read for a moment must not be replaced by new ones.
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_config_keeps_id_and_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut cfg = Config::default();
+        cfg.id = "123456789".to_owned();
+        cfg.key_pair = (vec![1; 64], vec![2; 32]);
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let file = Config::file_("");
+            let _file_guard = ConfigFileRestoreGuard::new(file.clone());
+            assert!(Config::set(cfg));
+            let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            let before = fs::read(&file).unwrap();
+            mode(0o000);
+            // As root everything can be read, so nothing can be shown.
+            let unreadable = fs::read(&file).is_err();
+            Config::load();
+            mode(0o600);
+            if unreadable {
+                assert_eq!(fs::read(&file).unwrap(), before);
+            }
+            // Readable again in the meantime: the same ID, not a new one.
+            mode(0o000);
+            let later = file.clone();
+            let restore = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                fs::set_permissions(later, fs::Permissions::from_mode(0o600)).unwrap();
+            });
+            assert_eq!(Config::load().id, "123456789");
+            restore.join().unwrap();
         });
     }
 
