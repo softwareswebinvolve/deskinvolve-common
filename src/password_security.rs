@@ -85,10 +85,9 @@ pub fn approve_mode() -> ApproveMode {
     }
 }
 
-pub fn hide_cm() -> bool {
-    approve_mode() == ApproveMode::Password
-        && verification_method() == VerificationMethod::OnlyUsePermanentPassword
-        && crate::config::option2bool("allow-hide-cm", &Config::get_option("allow-hide-cm"))
+/// A session is never hidden from the person being controlled.
+pub const fn hide_cm() -> bool {
+    false
 }
 
 const VERSION_LEN: usize = 2;

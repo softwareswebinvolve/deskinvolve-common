@@ -624,6 +624,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "DeskInvolve builds have one fixed server and no WebSocket option"]
     fn test_check_ws() {
         let options = Config::get_options();
         // enable websocket

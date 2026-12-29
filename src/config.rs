@@ -32,6 +32,7 @@ use permanent_password::{
 };
 
 use crate::{
+    brand,
     compress::{compress, decompress},
     log,
     password_security::{
@@ -54,7 +55,7 @@ const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 lazy_static::lazy_static! {
-    pub static ref ORG: RwLock<String> = RwLock::new("com.carriez".to_owned());
+    pub static ref ORG: RwLock<String> = RwLock::new(brand::ORG.to_owned());
 }
 
 type Size = (i32, i32, i32, i32);
@@ -68,18 +69,18 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new(brand::APP_NAME.to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(brand::locked_settings());
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref OVERWRITE_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    pub static ref OVERWRITE_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(brand::locked_local_settings());
+    pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(brand::hard_settings());
+    pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(brand::builtin_settings());
 }
 
 #[cfg(target_os = "android")]
@@ -96,8 +97,8 @@ lazy_static::lazy_static! {
     pub static ref APP_HOME_DIR: RwLock<String> = Default::default();
 }
 
-pub const LINK_DOCS_HOME: &str = "https://rustdesk.com/docs/en/";
-pub const LINK_DOCS_X11_REQUIRED: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
+pub const LINK_DOCS_HOME: &str = brand::WEBSITE;
+pub const LINK_DOCS_X11_REQUIRED: &str = brand::WEBSITE;
 
 lazy_static::lazy_static! {
     pub static ref HELPER_URL: HashMap<&'static str, &'static str> = HashMap::from([
@@ -113,8 +114,8 @@ const CHARS: &[char] = &[
     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ];
 
-pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
+pub const RENDEZVOUS_SERVERS: &[&str] = &[brand::SERVER];
+pub const RS_PUB_KEY: &str = brand::SERVER_KEY;
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
 pub const RELAY_PORT: i32 = 21117;
@@ -1068,54 +1069,13 @@ impl Config {
         }
     }
 
+    /// Always our own server: nothing stored or passed in can replace it.
     pub fn get_rendezvous_server() -> String {
-        let mut rendezvous_server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_option("custom-rendezvous-server");
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = CONFIG2.read().unwrap().rendezvous_server.clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_rendezvous_servers()
-                .drain(..)
-                .next()
-                .unwrap_or_default();
-        }
-        if !rendezvous_server.contains(':') {
-            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
-        }
-        rendezvous_server
+        format!("{}:{RENDEZVOUS_PORT}", brand::SERVER)
     }
 
     pub fn get_rendezvous_servers() -> Vec<String> {
-        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
-        if !s.is_empty() {
-            return vec![s];
-        }
-        let s = Self::get_option("custom-rendezvous-server");
-        if !s.is_empty() {
-            return vec![s];
-        }
-        let s = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-        if !s.is_empty() {
-            return vec![s];
-        }
-        let serial_obsolute = CONFIG2.read().unwrap().serial > SERIAL;
-        if serial_obsolute {
-            let ss: Vec<String> = Self::get_option("rendezvous-servers")
-                .split(',')
-                .filter(|x| x.contains('.'))
-                .map(|x| x.to_owned())
-                .collect();
-            if !ss.is_empty() {
-                return ss;
-            }
-        }
-        return RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect();
+        RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect()
     }
 
     pub fn reset_online() {
@@ -1466,6 +1426,12 @@ impl Config {
         if Self::is_disable_change_permanent_password() {
             return false;
         }
+        if !password.is_empty()
+            && (brand::IS_TEAM || password.chars().count() < brand::MIN_PERMANENT_PASSWORD_LEN)
+        {
+            log::error!("Refusing a permanent password that is not allowed in this app");
+            return false;
+        }
         let (preset_storage, preset_salt) = Self::get_preset_password_storage_and_salt();
         if preset_permanent_password_storage_matches_plain(&preset_storage, &preset_salt, password)
         {
@@ -1583,10 +1549,8 @@ impl Config {
     }
 
     pub fn get_preset_password_storage_and_salt() -> (String, String) {
-        let hard_settings = HARD_SETTINGS.read().unwrap();
-        let storage = hard_settings.get("password").cloned().unwrap_or_default();
-        let salt = hard_settings.get("salt").cloned().unwrap_or_default();
-        (storage, salt)
+        // Our builds never carry a preset password.
+        Default::default()
     }
 
     pub fn get_effective_permanent_password_salt() -> String {
@@ -2917,21 +2881,13 @@ fn is_option_can_save(
 }
 
 #[inline]
-pub fn is_incoming_only() -> bool {
-    HARD_SETTINGS
-        .read()
-        .unwrap()
-        .get("conn-type")
-        .map_or(false, |x| x == ("incoming"))
+pub const fn is_incoming_only() -> bool {
+    brand::IS_SUPPORT
 }
 
 #[inline]
-pub fn is_outgoing_only() -> bool {
-    HARD_SETTINGS
-        .read()
-        .unwrap()
-        .get("conn-type")
-        .map_or(false, |x| x == ("outgoing"))
+pub const fn is_outgoing_only() -> bool {
+    brand::IS_TEAM
 }
 
 #[inline]
@@ -3087,10 +3043,10 @@ impl Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
-    static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct ConfigStateTestGuard {
         original_config: Config,
@@ -3166,6 +3122,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "DeskInvolve builds have no preset password"]
     fn test_hbbs_00_hashed_preset_password_storage_matches_plain_with_salt() {
         let salt = "salt123";
         let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
@@ -3184,6 +3141,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "DeskInvolve builds have no preset password"]
     fn test_legacy_plain_preset_password_with_00_hash_shape_without_salt_keeps_old_behavior() {
         let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
         let storage = "00".to_owned() + &base64::encode(h1, base64::Variant::Original);
@@ -3229,6 +3187,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "DeskInvolve builds have no preset password"]
     fn test_legacy_plain_preset_password_uses_local_salt_for_challenge() {
         let mut config = Config::default();
         config.salt = "local1".to_owned();
@@ -3242,6 +3201,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "DeskInvolve builds have no preset password"]
     fn test_malformed_preset_password_with_salt_is_not_usable() {
         for storage in ["01secret", "00not-a-valid-hash"] {
             let hard_settings = HashMap::from([
@@ -3648,7 +3608,7 @@ mod tests {
         assert!(Config::get_option("b") == "c");
         assert!(Config::get_option("d") == "c");
         DEFAULT_SETTINGS.write().unwrap().clear();
-        OVERWRITE_SETTINGS.write().unwrap().clear();
+        *OVERWRITE_SETTINGS.write().unwrap() = brand::locked_settings();
         CONFIG2.write().unwrap().options.clear();
 
         DEFAULT_LOCAL_SETTINGS
@@ -3682,7 +3642,7 @@ mod tests {
         assert!(LocalConfig::get_option("b") == "c");
         assert!(LocalConfig::get_option("d") == "c");
         DEFAULT_LOCAL_SETTINGS.write().unwrap().clear();
-        OVERWRITE_LOCAL_SETTINGS.write().unwrap().clear();
+        *OVERWRITE_LOCAL_SETTINGS.write().unwrap() = brand::locked_local_settings();
         LOCAL_CONFIG.write().unwrap().options.clear();
 
         DEFAULT_DISPLAY_SETTINGS
