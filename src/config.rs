@@ -592,6 +592,13 @@ impl Config2 {
         }
     }
 
+    /// These settings with the trusted devices of `own`, or with none if `own` has none.
+    pub fn with_trusted_devices_of(mut self, own: &Self) -> Self {
+        self.trusted_devices.clone_from(&own.trusted_devices);
+        self.trusted_devices_v2.clone_from(&own.trusted_devices_v2);
+        self
+    }
+
     pub fn set_trusted_devices_v2(value: String) -> crate::ResultType<()> {
         Self {
             trusted_devices_v2: (!value.is_empty()).then(|| toml::Value::String(value)),
@@ -1572,6 +1579,13 @@ impl Config {
     pub fn get_local_permanent_password_storage_and_salt() -> (String, String) {
         let config = CONFIG.read().unwrap();
         (config.password.clone(), config.salt.clone())
+    }
+
+    /// These settings with the permanent password of `own`, or with none if `own` has none.
+    pub fn with_permanent_password_of(mut self, own: &Self) -> Self {
+        self.password.clone_from(&own.password);
+        self.salt.clone_from(&own.salt);
+        self
     }
 
     /// Persist permanent password storage and salt from service->user config sync.
