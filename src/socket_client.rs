@@ -7,7 +7,7 @@ use crate::{
     websocket::{self, check_ws, is_ws_endpoint},
     ResultType, Stream,
 };
-use anyhow::Context;
+use anyhow::{bail, Context};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio_socks::{IntoTargetAddr, TargetAddr};
@@ -164,10 +164,9 @@ pub async fn connect_tcp_local<
     if let Some(target_addr) = target.resolve() {
         if let Some(local_addr) = local {
             if local_addr.is_ipv6() && target_addr.is_ipv4() {
-                let resolved_target = query_nip_io(target_addr).await?;
-                return Ok(Stream::Tcp(
-                    FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
-                ));
+                // Upstream asks a third party (a public name service) for an IPv6 address here.
+                // That would tell it whom we connect to; the relay is reached by name instead.
+                bail!("{target_addr} has no IPv6 address to connect to directly");
             }
         }
     }
@@ -185,21 +184,10 @@ pub fn is_ipv4(target: &TargetAddr<'_>) -> bool {
     }
 }
 
+/// Unchanged: our servers are reached by name, and the system's resolver finds the IPv6 address on
+/// networks that have only IPv6. Upstream sent IPv4 addresses through a third party's name service.
 #[inline]
-pub async fn query_nip_io(addr: &SocketAddr) -> ResultType<SocketAddr> {
-    tokio::net::lookup_host(format!("{}.nip.io:{}", addr.ip(), addr.port()))
-        .await?
-        .find(|x| x.is_ipv6())
-        .context("Failed to get ipv6 from nip.io")
-}
-
-#[inline]
-pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
-    if !ipv4 && crate::is_ipv4_str(&addr) {
-        if let Some(ip) = addr.split(':').next() {
-            return addr.replace(ip, &format!("{ip}.nip.io"));
-        }
-    }
+pub fn ipv4_to_ipv6(addr: String, _ipv4: bool) -> String {
     addr
 }
 
@@ -296,41 +284,22 @@ pub async fn rebind_udp_for(
 
 #[cfg(test)]
 mod tests {
-    use std::net::ToSocketAddrs;
-
     use super::*;
 
-    #[test]
-    fn test_nat64() {
-        test_nat64_async();
-    }
-
-    #[tokio::main(flavor = "current_thread")]
-    async fn test_nat64_async() {
-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), true), "1.1.1.1");
-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), false), "1.1.1.1.nip.io");
-        assert_eq!(
-            ipv4_to_ipv6("1.1.1.1:8080".to_owned(), false),
-            "1.1.1.1.nip.io:8080"
-        );
-        assert_eq!(
-            ipv4_to_ipv6("rustdesk.com".to_owned(), false),
-            "rustdesk.com"
-        );
-        if ("rustdesk.com:80")
-            .to_socket_addrs()
-            .unwrap()
-            .next()
-            .unwrap()
-            .is_ipv6()
-        {
-            assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap())
-                .await
-                .unwrap()
-                .is_ipv6());
-            return;
+    #[tokio::test]
+    async fn no_third_party_is_asked_for_an_ipv6_address() {
+        for addr in ["1.1.1.1", "1.1.1.1:8080", "connect.webinvolve.com:21117"] {
+            for ipv4 in [true, false] {
+                assert_eq!(ipv4_to_ipv6(addr.to_owned(), ipv4), addr);
+            }
         }
-        assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap()).await.is_err());
+        let peer: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let local: SocketAddr = "[::]:0".parse().unwrap();
+        let start = std::time::Instant::now();
+        let error = connect_tcp_local(peer, Some(local), 3000).await.err();
+        assert!(error.unwrap().to_string().contains("no IPv6 address"));
+        assert!(start.elapsed().as_millis() < 500, "refused without a lookup");
+        assert!(!include_str!("socket_client.rs").contains(concat!("nip", ".io")));
     }
 
     #[test]
