@@ -6,6 +6,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Mutex, RwLock},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -736,21 +737,30 @@ fn load_path_or_default<
             Ok(config) => return (config, true),
             Err(err) => err,
         };
-        let readable = match &err {
+        let damaged = match &err {
             confy::ConfyError::GeneralLoadError(err)
                 if err.kind() == std::io::ErrorKind::NotFound =>
             {
                 return (T::default(), true);
             }
-            confy::ConfyError::GeneralLoadError(_)
-            | confy::ConfyError::ReadConfigurationFileError(_) => false,
-            // The content is damaged: trying again does not help, and new settings have to be
-            // possible.
+            confy::ConfyError::ReadConfigurationFileError(err) => {
+                err.kind() == std::io::ErrorKind::InvalidData
+            }
+            confy::ConfyError::GeneralLoadError(_) => false,
             _ => true,
         };
-        if readable || tries >= TRIES {
+        if damaged || tries >= TRIES {
             log::error!("Failed to load config '{}': {}", file.display(), err);
-            return (T::default(), readable);
+            if damaged {
+                // Trying again does not help and new settings have to be possible, but whatever
+                // can still be saved from the old file stays.
+                let mut bad = file.clone().into_os_string();
+                bad.push(".bad");
+                if let Err(err) = fs::rename(&file, bad) {
+                    log::error!("Failed to keep the damaged config: {err}");
+                }
+            }
+            return (T::default(), damaged);
         }
         tries += 1;
         std::thread::sleep(PAUSE);
@@ -774,7 +784,54 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
 }
 
+/// The main settings (ID, keys, permanent password) of this process are invented, because the file
+/// is there but cannot be read. Until it can be, nothing is written and nobody is served.
+static MAIN_UNREADABLE: AtomicBool = AtomicBool::new(false);
+/// Another process of the app owns the main settings; this one only has a copy.
+static MAIN_IS_COPY: AtomicBool = AtomicBool::new(false);
+
 impl Config {
+    pub fn is_unreadable() -> bool {
+        MAIN_UNREADABLE.load(Ordering::SeqCst)
+    }
+
+    /// For the windows beside the process that serves connections. With a copy in several
+    /// processes, the last one to write would bring back an old ID or password.
+    pub fn set_is_copy(copy: bool) {
+        MAIN_IS_COPY.store(copy, Ordering::SeqCst);
+    }
+
+    /// Only in memory: the owner of the settings has stored it.
+    pub fn adopt_id(id: &str) {
+        CONFIG.write().unwrap().id = id.to_owned();
+    }
+
+    /// The file as it is. Never touches `CONFIG`, which may be in the middle of loading.
+    fn load_main() -> (Config, bool) {
+        let (config, readable) = load_path_or_default::<Config>(Self::file_(""));
+        if !readable && !MAIN_UNREADABLE.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if Self::reload_main() {
+                    return;
+                }
+            });
+        }
+        (config, readable)
+    }
+
+    /// True once the real settings are back.
+    fn reload_main() -> bool {
+        if !load_path_or_default::<Config>(Self::file_("")).1 {
+            return false;
+        }
+        let config = Self::load();
+        *CONFIG.write().unwrap() = config;
+        MAIN_UNREADABLE.store(false, Ordering::SeqCst);
+        log::info!("The settings can be read again");
+        true
+    }
+
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
     ) -> T {
@@ -794,7 +851,7 @@ impl Config {
     }
 
     fn load() -> Config {
-        let (mut config, may_store) = load_path_or_default::<Config>(Self::file_(""));
+        let (mut config, may_store) = Self::load_main();
         let mut store = false;
         if let Err(err) = Self::validate_or_decrypt_permanent_password_storage(&mut config) {
             log::error!("Failed to validate or decrypt permanent password storage: {err}");
@@ -900,6 +957,13 @@ impl Config {
     }
 
     fn store(&self) {
+        if MAIN_IS_COPY.load(Ordering::SeqCst) {
+            return;
+        }
+        if Self::is_unreadable() {
+            log::error!("The settings cannot be read, so they are not written either");
+            return;
+        }
         let mut config = self.clone();
         Self::prepare_config_for_store(&mut config);
         if !config.password.is_empty()
@@ -1266,7 +1330,12 @@ impl Config {
         if let Some(p) = lock.as_ref() {
             return p.clone();
         }
-        let mut config = Config::load_::<Config>("");
+        let (mut config, readable) = Self::load_main();
+        if !readable {
+            // Only for the moment, and not remembered: the real keys are still in the file.
+            let (pk, sk) = sign::gen_keypair();
+            return (sk.0.to_vec(), pk.0.into());
+        }
         if config.key_pair.0.is_empty() {
             log::info!("Generated new keypair for id: {}", config.id);
             let (pk, sk) = sign::gen_keypair();
@@ -3365,6 +3434,59 @@ pub(crate) mod tests {
             });
             assert_eq!(Config::load().id, "123456789");
             restore.join().unwrap();
+            // Whatever is changed meanwhile must not write the invented settings.
+            if unreadable {
+                mode(0o000);
+                *CONFIG.write().unwrap() = Config::load();
+                assert!(Config::is_unreadable());
+                *KEY_PAIR.lock().unwrap() = None;
+                let invented = Config::get_key_pair();
+                Config::set_key_confirmed(true);
+                Config::set_host_key_confirmed("host", true);
+                Config::set_id("987654321");
+                mode(0o600);
+                assert_eq!(fs::read(&file).unwrap(), before);
+                assert!(Config::reload_main());
+                assert!(!Config::is_unreadable());
+                assert_eq!(Config::get().id, "123456789");
+                assert_ne!(Config::get_key_pair(), invented);
+                *KEY_PAIR.lock().unwrap() = None;
+            }
+        });
+    }
+
+    #[test]
+    fn test_a_copy_never_writes_the_main_settings() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let file = Config::file_("");
+            let _file_guard = ConfigFileRestoreGuard::new(file.clone());
+            let mut cfg = Config::default();
+            cfg.id = "123456789".to_owned();
+            assert!(Config::set(cfg));
+            let before = fs::read(&file).unwrap();
+            Config::set_is_copy(true);
+            Config::adopt_id("987654321");
+            Config::set_salt("old");
+            Config::set_key_confirmed(true);
+            Config::set_id("111111111");
+            Config::set_is_copy(false);
+            assert_eq!(fs::read(&file).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn test_a_damaged_config_is_kept_aside() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let file = Config::file_("");
+            let bad = PathBuf::from(format!("{}.bad", file.display()));
+            let _file_guard = ConfigFileRestoreGuard::new(file.clone());
+            let _bad_guard = ConfigFileRestoreGuard::new(bad.clone());
+            for content in [&b"enc_id = [broken"[..], &b"\xff\xfe"[..]] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, content).unwrap();
+                assert!(!Config::load().id.is_empty());
+                assert_eq!(fs::read(&bad).unwrap(), content);
+            }
         });
     }
 
