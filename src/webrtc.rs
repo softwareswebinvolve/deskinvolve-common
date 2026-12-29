@@ -157,16 +157,6 @@ const FRAG_END: u8 = 0;
 /// unauthenticated peer can make a receiver hold. Kept at parity with TCP on purpose: one session
 /// moves between both paths, so a transport-specific ceiling would kill it on the other one.
 const MAX_RECV_MESSAGE: usize = crate::bytes_codec::MAX_FRAME_LENGTH;
-// Four networks, not four names: webrtc-ice queries each URL from its own socket, so entries
-// sharing a host buy no redundancy - the two this list used to carry failed together, in the same
-// millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
-// entry is for networks that pass no other UDP port.
-static DEFAULT_ICE_SERVERS: [&str; 4] = [
-    "stun:stun.cloudflare.com:3478",
-    "stun:stun.l.google.com:19302",
-    "stun:stun.antisip.com:3478",
-    "stun:stun.nextcloud.com:443",
-];
 
 lazy_static::lazy_static! {
     static ref SESSIONS: Arc::<Mutex<HashMap<String, WebRTCStream>>> = Default::default();
@@ -511,47 +501,15 @@ impl WebRTCStream {
         ))
     }
 
-    /// The default UDP STUN servers as bare `host:port`, for application-level address probes.
-    pub fn default_stun_servers() -> Vec<String> {
-        DEFAULT_ICE_SERVERS
-            .iter()
-            .filter_map(|url| url.strip_prefix("stun:").map(str::to_owned))
-            .collect()
-    }
-
     /// Split out from `get_ice_servers` so parsing can be exercised without touching the
     /// process-global, on-disk-persisted option — the tests run in parallel threads of one
     /// process, so a test that rewrote it raced every peer connection another test was building.
     fn parse_ice_servers(cfg: &str) -> Vec<RTCIceServer> {
-        let mut ice_servers = Vec::new();
-        let mut has_stun = false;
-
-        for url in cfg.split(',').map(str::trim) {
-            if let Some(ice_server) = Self::get_ice_server_from_url(url) {
-                // Detect STUN in user config
-                if ice_server
-                    .urls
-                    .iter()
-                    .any(|u| u.starts_with("stun:") || u.starts_with("stuns:"))
-                {
-                    has_stun = true;
-                }
-
-                ice_servers.push(ice_server);
-            }
-        }
-
-        // If there is no STUN (either TURN-only or empty config) → prepend defaults
-        if !has_stun {
-            ice_servers.insert(
-                0,
-                RTCIceServer {
-                    urls: DEFAULT_ICE_SERVERS.iter().map(|s| s.to_string()).collect(),
-                    ..Default::default()
-                },
-            );
-        }
-        ice_servers
+        // DeskInvolve: no default STUN servers, because those would be other companies' computers.
+        cfg.split(',')
+            .map(str::trim)
+            .filter_map(Self::get_ice_server_from_url)
+            .collect()
     }
 
     /// How many binding requests the answerer's ICE agent sends on a pair without a response
@@ -1541,7 +1499,7 @@ pub fn is_webrtc_endpoint(endpoint: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::webrtc::WebRTCStream;
-    use crate::webrtc::{NewStreamHandoff, DEFAULT_ICE_SERVERS, FRAG_MORE, SESSIONS, WEBRTC_RT};
+    use crate::webrtc::{NewStreamHandoff, FRAG_MORE, SESSIONS, WEBRTC_RT};
     use bytes::{BufMut, Bytes, BytesMut};
     use std::{collections::HashMap, sync::Arc, time::Duration};
     use tokio::sync::Barrier;
@@ -1649,10 +1607,7 @@ mod tests {
     // one process, so mutating it raced every peer connection the loopback tests were building.
     #[test]
     fn test_webrtc_ice_server_list() {
-        assert_eq!(
-            WebRTCStream::parse_ice_servers("")[0].urls[0],
-            DEFAULT_ICE_SERVERS[0].to_string()
-        );
+        assert!(WebRTCStream::parse_ice_servers("").is_empty());
 
         // Unusable entries drop out of the list; the rest of the config still applies.
         let parsed = WebRTCStream::parse_ice_servers(
@@ -1662,10 +1617,10 @@ mod tests {
         assert_eq!(parsed[1].urls[0], "turn:example.com:3478");
         assert_eq!(parsed.len(), 2);
 
-        // TURN-only config still gets the default STUN servers prepended.
+        // Nothing is added to what is configured.
         let turn_only = WebRTCStream::parse_ice_servers("turn://u:p@example.com:3478");
-        assert_eq!(turn_only[0].urls[0], DEFAULT_ICE_SERVERS[0].to_string());
-        assert_eq!(turn_only[1].urls[0], "turn:example.com:3478");
+        assert_eq!(turn_only.len(), 1);
+        assert_eq!(turn_only[0].urls[0], "turn:example.com:3478");
     }
 
     #[test]
