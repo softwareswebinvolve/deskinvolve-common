@@ -51,6 +51,7 @@ pub(crate) fn locked_settings() -> HashMap<String, String> {
         // No listeners besides the registration with our server.
         ("direct-server", "N"),
         ("enable-lan-discovery", "N"),
+        ("allow-auto-record-incoming", "N"),
         ("allow-auto-update", "N"),
     ])
 }
@@ -60,6 +61,9 @@ pub(crate) fn locked_local_settings() -> HashMap<String, String> {
         // Upstream's update check. Ours is in the app's `our_update` module.
         ("enable-check-update", "N"),
         ("allow-remote-cm-modification", "N"),
+        // No recording. Without its button nobody could stop one that began by itself.
+        ("hide-recording-button", "Y"),
+        ("allow-auto-record-outgoing", "N"),
     ])
 }
 
@@ -78,6 +82,15 @@ pub(crate) fn builtin_settings() -> HashMap<String, String> {
         ("hide-powered-by-me", "Y"),
         ("hide-help-cards", "Y"),
         ("hide-toolbar-switch-sides", "Y"),
+        // Only the screen and files are on offer. What the core asks and refuses for the others
+        // stays, because another program can still want them.
+        ("hide-toolbar-view-camera", "Y"),
+        ("hide-toolbar-terminal", "Y"),
+        ("hide-toolbar-tcp-tunneling", "Y"),
+        ("hide-toolbar-voice-call", "Y"),
+        ("hide-view-camera-menu", "Y"),
+        ("hide-terminal-menu", "Y"),
+        ("hide-tcp-tunneling-menu", "Y"),
         ("allow-deep-link-password", "N"),
         ("allow-deep-link-server-settings", "N"),
     ])
@@ -168,6 +181,32 @@ mod tests {
         assert_eq!(Config::get_rendezvous_server(), format!("{SERVER}:21116"));
         assert_eq!(Config::get_rendezvous_servers(), vec![SERVER.to_owned()]);
         config::EXE_RENDEZVOUS_SERVER.write().unwrap().clear();
+    }
+
+    #[test]
+    fn camera_terminal_tunnel_voice_and_recording_are_not_on_offer() {
+        let _guard = config::tests::CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        for key in [
+            "hide-toolbar-view-camera",
+            "hide-toolbar-terminal",
+            "hide-toolbar-tcp-tunneling",
+            "hide-toolbar-voice-call",
+            "hide-view-camera-menu",
+            "hide-terminal-menu",
+            "hide-tcp-tunneling-menu",
+        ] {
+            assert_eq!(config::BUILTIN_SETTINGS.read().unwrap()[key], "Y", "{key}");
+        }
+        for (key, wanted, locked) in [
+            ("hide-recording-button", "", "Y"),
+            ("allow-auto-record-outgoing", "Y", "N"),
+        ] {
+            config::LocalConfig::set_option(key.into(), wanted.into());
+            assert_eq!(config::LocalConfig::get_option(key), locked, "{key}");
+        }
+        let incoming = "allow-auto-record-incoming";
+        Config::set_option(incoming.into(), "Y".into());
+        assert_eq!(Config::get_option(incoming), "N");
     }
 
     #[test]
