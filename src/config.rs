@@ -681,10 +681,38 @@ fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> S
     encrypt_str_or_original(plain, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
 }
 
+/// Every read of a settings file goes through here.
+///
+/// While another process replaces a file, Windows can say for a moment that there is none
+/// (measured: 20 to 50 ms, once in some thousand times). Whoever believes that goes on with the
+/// defaults and may save them: a new ID and new keys, no permanent password, no 2FA. Listing the
+/// folder waits until Windows has finished the replacement. A file that was never there costs
+/// two listings.
+fn read_file<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
+    path: impl AsRef<Path>,
+) -> std::result::Result<T, confy::ConfyError> {
+    let path = path.as_ref();
+    let mut result = confy::load_path(path);
+    #[cfg(windows)]
+    for _ in 0..2 {
+        match &result {
+            Err(confy::ConfyError::GeneralLoadError(err))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => break,
+        }
+        let Some(Ok(folder)) = path.parent().map(fs::read_dir) else {
+            break;
+        };
+        folder.take_while(|x| x.is_ok()).for_each(drop);
+        result = confy::load_path(path);
+    }
+    result
+}
+
 fn try_load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     path: PathBuf,
 ) -> crate::ResultType<T> {
-    match confy::load_path(path) {
+    match read_file(path) {
         Ok(config) => Ok(config),
         Err(confy::ConfyError::GeneralLoadError(error))
             if error.kind() == std::io::ErrorKind::NotFound =>
@@ -699,7 +727,7 @@ fn try_load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
 fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     path: PathBuf,
 ) -> crate::ResultType<T> {
-    match confy::load_path(path) {
+    match read_file(path) {
         Ok(config) => Ok(config),
         Err(error)
             if matches!(&error, confy::ConfyError::BadTomlData(_))
@@ -740,7 +768,7 @@ fn load_path_or_default<
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
     let mut tries = 1;
     loop {
-        let err = match confy::load_path(&file) {
+        let err = match read_file(&file) {
             Ok(config) => return (config, true),
             Err(err) => err,
         };
@@ -787,7 +815,118 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
     #[cfg(windows)]
     {
-        Ok(confy::store_path(path, cfg)?)
+        // `confy` ends with `fs::rename`. Windows refuses that while anybody reads the old file:
+        // the change would be lost and the new file, with the keys in it, would stay in the
+        // folder. So `confy` writes a new file, and it is put in place in a way that readers do
+        // not stop. See `read_file` for what a reader can see meanwhile.
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut new = path.clone().into_os_string();
+        new.push(format!(
+            ".{}_{}_{}.new",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |x| x.as_nanos())
+        ));
+        let new = PathBuf::from(new);
+        let result = confy::store_path(&new, cfg)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Ok(replace_file::replace(&new, &path)?));
+        if result.is_err() {
+            // It has the keys in it.
+            fs::remove_file(&new).ok();
+        }
+        result
+    }
+}
+
+#[cfg(windows)]
+mod replace_file {
+    use std::{
+        ffi::c_void,
+        fs, io,
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+        path::Path,
+        time::Duration,
+    };
+
+    // FILE_RENAME_INFO, without the name that follows it.
+    #[repr(C)]
+    struct RenameInfo {
+        flags: u32,
+        root: *mut c_void,
+        name_bytes: u32,
+        name: [u16; 1],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    /// Moves `new` over `path`, also while others read the old file.
+    pub fn replace(new: &Path, path: &Path) -> io::Result<()> {
+        // Another program, such as a virus scanner, can hold the file for a moment.
+        const TRIES: u32 = 20;
+        const PAUSE: Duration = Duration::from_millis(25);
+        const ACCESS_DENIED: i32 = 5;
+        const SHARING_VIOLATION: i32 = 32;
+        let mut tries = 1;
+        loop {
+            let err = match rename_over(new, path) {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+            match err.raw_os_error() {
+                Some(ACCESS_DENIED | SHARING_VIOLATION) if tries < TRIES => {}
+                Some(ACCESS_DENIED | SHARING_VIOLATION) => return Err(err),
+                // The disk cannot do it (not NTFS, or a network folder).
+                _ => return fs::rename(new, path),
+            }
+            tries += 1;
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    fn rename_over(new: &Path, path: &Path) -> io::Result<()> {
+        const DELETE: u32 = 0x0001_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_RENAME_INFO_EX: i32 = 22;
+        const REPLACE_IF_EXISTS: u32 = 1;
+        const POSIX_SEMANTICS: u32 = 2;
+
+        let file = fs::OpenOptions::new()
+            .access_mode(DELETE | SYNCHRONIZE)
+            .open(new)?;
+        let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let size = std::mem::size_of::<RenameInfo>() + name.len() * 2;
+        // u64: aligned for the structure; zeroed, so the name ends with a zero.
+        let mut buffer = vec![0u64; (size + 7) / 8];
+        let info = buffer.as_mut_ptr() as *mut RenameInfo;
+        // SAFETY: the buffer is aligned and has room for the structure and the whole name, and the
+        // handle is open during the call.
+        let done = unsafe {
+            (*info).flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+            (*info).name_bytes = (name.len() * 2) as u32;
+            let to = std::ptr::addr_of_mut!((*info).name) as *mut u16;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
+            SetFileInformationByHandle(
+                file.as_raw_handle() as _,
+                FILE_RENAME_INFO_EX,
+                info as _,
+                size as u32,
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -1887,7 +2026,7 @@ static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Self::path(id)) {
+        match read_file(Self::path(id)) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
                 let mut store = false;
@@ -2537,7 +2676,7 @@ pub struct LanPeers {
 impl LanPeers {
     pub fn load() -> LanPeers {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Config::file_("_lan_peers")) {
+        match read_file(Config::file_("_lan_peers")) {
             Ok(peers) => peers,
             Err(err) => {
                 log::error!("Failed to load lan peers: {}", err);
@@ -3155,6 +3294,30 @@ pub(crate) mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn settings_are_saved_while_somebody_reads_them() {
+        let folder = std::env::temp_dir().join(format!("deskinvolve-save-{}", std::process::id()));
+        let file = folder.join("x.toml");
+        let settings = |id: &str| Config {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(load_path::<Config>(file.clone()).id, "");
+        store_path(file.clone(), settings("1")).unwrap();
+        let reader = fs::File::open(&file).unwrap();
+        store_path(file.clone(), settings("2")).unwrap();
+        drop(reader);
+        assert_eq!(load_path::<Config>(file.clone()).id, "2");
+
+        // Not possible at all: an error, and no copy with the keys stays behind.
+        let blocked = folder.join("y.toml");
+        fs::create_dir_all(blocked.join("not empty")).unwrap();
+        assert!(store_path(blocked, settings("3")).is_err());
+        #[cfg(windows)]
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     struct ConfigStateTestGuard {
         original_config: Config,

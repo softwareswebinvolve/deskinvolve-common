@@ -1,5 +1,7 @@
 //! Several processes of the app share one settings file. None of them may lose the ID, the keys or
-//! the permanent password while others write.
+//! the permanent password while others write. Windows only: that is where replacing a file is not
+//! atomic, and the check of the test folder fits only its paths.
+#![cfg(windows)]
 use hbb_common::{
     brand,
     config::{Config, APP_NAME},
@@ -115,8 +117,14 @@ fn processes_keep_id_keys_and_password() {
         assert!(w.wait().unwrap().success());
     }
     let after = read("read", &dir);
+    let left: Vec<_> = std::fs::read_dir(Config::file().parent().unwrap())
+        .unwrap()
+        .map(|x| x.unwrap().path())
+        .filter(|x| x.is_file() && x.extension() != Some("toml".as_ref()))
+        .collect();
     std::fs::remove_dir_all(&folder).ok();
     println!("{runs} starts, {wrong} with another identity");
     assert_eq!(after, before, "the settings file has another identity now");
     assert_eq!(wrong, 0, "of {runs} starts");
+    assert!(left.is_empty(), "copies of the settings stay behind: {:?}", left);
 }
