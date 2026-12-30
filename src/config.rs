@@ -723,16 +723,23 @@ fn try_load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     }
 }
 
+/// The file was read, and its content is not a configuration.
+fn is_invalid(error: &confy::ConfyError) -> bool {
+    match error {
+        confy::ConfyError::BadTomlData(_) => true,
+        confy::ConfyError::ReadConfigurationFileError(error) => {
+            error.kind() == std::io::ErrorKind::InvalidData
+        }
+        _ => false,
+    }
+}
+
 fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     path: PathBuf,
 ) -> crate::ResultType<T> {
     match read_file(path) {
         Ok(config) => Ok(config),
-        Err(error)
-            if matches!(&error, confy::ConfyError::BadTomlData(_))
-                || matches!(&error, confy::ConfyError::ReadConfigurationFileError(error)
-                    if error.kind() == std::io::ErrorKind::InvalidData) =>
-        {
+        Err(error) if is_invalid(&error) => {
             crate::throttled_log!(
                 CONFIG_STORE_LOG_INTERVAL,
                 warn,
@@ -2068,12 +2075,15 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         // The recent list is sorted by the time of the files: the oldest first keeps the order.
         for (id, _, path) in Self::get_vec_id_modified_time_path(&None).into_iter().rev() {
-            let done = try_load_path::<Self>(path.clone()).and_then(|mut config| {
-                if config.clear_passwords() {
-                    store_path(path, config)?;
-                }
-                Ok(())
-            });
+            let done = match read_file::<Self>(&path) {
+                Ok(mut config) => match config.clear_passwords() {
+                    true => store_path(path, config),
+                    false => Ok(()),
+                },
+                // Nobody can use it, and there may be a password in it.
+                Err(err) if is_invalid(&err) => fs::remove_file(path).map_err(Into::into),
+                Err(err) => Err(err.into()),
+            };
             if let Err(err) = done {
                 log::error!("Failed to look for a saved password of '{}': {}", id, err);
             }
@@ -4215,6 +4225,25 @@ pub(crate) mod tests {
             assert!(clean(&raw(id)), "{}", on_disk(id));
         }
         assert_eq!(order(), before);
+        // One that nobody can read, and one that cannot be read right now.
+        let broken = [&b"password = [1, 2\n"[..], &b"password = \"\xff"[..]];
+        for (id, content) in ids.iter().zip(broken) {
+            fs::write(PeerConfig::path(id), content).unwrap();
+        }
+        #[cfg(unix)]
+        let closed = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(PeerConfig::path(ids[2]), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        closed(0o000);
+        PeerConfig::forget_passwords();
+        #[cfg(unix)]
+        closed(0o600);
+        assert!(!PeerConfig::exists(ids[0]) && !PeerConfig::exists(ids[1]));
+        assert!(clean(&raw(ids[2])));
+        old(ids[0]);
+        PeerConfig::forget_passwords();
         // Once is enough.
         let time = |id| fs::metadata(PeerConfig::path(id)).unwrap().modified().unwrap();
         let written = time(ids[0]);
