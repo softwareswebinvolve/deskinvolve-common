@@ -37,8 +37,7 @@ use crate::{
     compress::{compress, decompress},
     log,
     password_security::{
-        decrypt_str_or_original, decrypt_vec_or_original, encrypt_str_or_original,
-        encrypt_vec_or_original, symmetric_crypt,
+        decrypt_str_or_original, encrypt_str_or_original, symmetric_crypt,
     },
 };
 
@@ -2029,21 +2028,13 @@ impl PeerConfig {
         match read_file(Self::path(id)) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
-                let mut store = false;
-                let (password, _, store2) =
-                    decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
-                config.password = password;
-                store = store || store2;
-                for opt in ["rdp_password", "os-username", "os-password"] {
-                    if let Some(v) = config.options.get_mut(opt) {
-                        let (encrypted, _, store2) =
-                            decrypt_str_or_original(v, PASSWORD_ENC_VERSION);
-                        *v = encrypted;
-                        store = store || store2;
+                config.clear_passwords();
+                if let Some(v) = config.options.get_mut("os-username") {
+                    let (username, _, store) = decrypt_str_or_original(v, PASSWORD_ENC_VERSION);
+                    *v = username;
+                    if store {
+                        config.store_(id);
                     }
-                }
-                if store {
-                    config.store_(id);
                 }
                 // Credentials must not reach general-purpose peer settings or UI data.
                 config.trusted_device_v2.clear();
@@ -2061,6 +2052,34 @@ impl PeerConfig {
         }
     }
 
+    /// Passwords for other computers are never on disk. Returns whether there was one.
+    fn clear_passwords(&mut self) -> bool {
+        let mut found = !self.password.is_empty();
+        self.password.clear();
+        for opt in ["rdp_password", "os-password"] {
+            found |= self.options.remove(opt).is_some();
+        }
+        found
+    }
+
+    /// Deletes the passwords that older versions have saved.
+    pub fn forget_passwords() {
+        let _config = CONFIG.read().unwrap();
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        // The recent list is sorted by the time of the files: the oldest first keeps the order.
+        for (id, _, path) in Self::get_vec_id_modified_time_path(&None).into_iter().rev() {
+            let done = try_load_path::<Self>(path.clone()).and_then(|mut config| {
+                if config.clear_passwords() {
+                    store_path(path, config)?;
+                }
+                Ok(())
+            });
+            if let Err(err) = done {
+                log::error!("Failed to look for a saved password of '{}': {}", id, err);
+            }
+        }
+    }
+
     pub fn store(&self, id: &str) {
         let _lock = CONFIG.read().unwrap();
         self.store_(id);
@@ -2068,12 +2087,9 @@ impl PeerConfig {
 
     fn store_(&self, id: &str) {
         let mut config = self.clone();
-        config.password =
-            encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
-        for opt in ["rdp_password", "os-username", "os-password"] {
-            if let Some(v) = config.options.get_mut(opt) {
-                *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
-            }
+        config.clear_passwords();
+        if let Some(v) = config.options.get_mut("os-username") {
+            *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         // A stale settings snapshot must not overwrite a newly issued credential.
@@ -2111,6 +2127,7 @@ impl PeerConfig {
         let mut config: Self = try_load_path(Self::path(id))?;
         config.trusted_device_v2 = value;
         config.info = info;
+        config.clear_passwords();
         store_path(Self::path(id), config)
     }
 
@@ -4139,6 +4156,73 @@ pub(crate) mod tests {
                     & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn rule_12_no_password_for_another_computer_is_on_disk() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let ids = ["rule-12-a", "rule-12-b", "rule-12-c", "rule:12/d"];
+        let on_disk = |id: &str| fs::read_to_string(PeerConfig::path(id)).unwrap();
+        let config = PeerConfig {
+            password: b"secret-1".to_vec(),
+            options: HashMap::from([
+                ("rdp_password".to_owned(), "secret-2".to_owned()),
+                ("os-password".to_owned(), "secret-3".to_owned()),
+                ("os-username".to_owned(), "someone".to_owned()),
+                ("alias".to_owned(), "Office".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        let clean = |config: &PeerConfig| {
+            config.password.is_empty()
+                && !config.options.contains_key("rdp_password")
+                && !config.options.contains_key("os-password")
+                && config.options["alias"] == "Office"
+        };
+        // As older versions wrote it.
+        let old = |id: &str| {
+            store_path(PeerConfig::path(id), &config).unwrap();
+            assert!(on_disk(id).contains("secret-2") && on_disk(id).contains("password = ["));
+        };
+        let raw = |id: &str| try_load_path::<PeerConfig>(PeerConfig::path(id)).unwrap();
+
+        config.store(ids[0]);
+        assert!(clean(&raw(ids[0])), "{}", on_disk(ids[0]));
+        assert_eq!(PeerConfig::load(ids[0]).options["os-username"], "someone");
+
+        old(ids[0]);
+        assert!(clean(&PeerConfig::load(ids[0])));
+        old(ids[0]);
+        PeerConfig::set_trusted_device_v2(ids[0], "token".into(), Default::default()).unwrap();
+        assert!(clean(&raw(ids[0])), "{}", on_disk(ids[0]));
+
+        let order = || {
+            PeerConfig::get_vec_id_modified_time_path(&None)
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .filter(|id| ids.contains(&id.as_str()))
+                .collect::<Vec<_>>()
+        };
+        for id in ids {
+            old(id);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before = order();
+        assert_eq!(before.len(), ids.len());
+        PeerConfig::forget_passwords();
+        for id in ids {
+            assert!(clean(&raw(id)), "{}", on_disk(id));
+        }
+        assert_eq!(order(), before);
+        // Once is enough.
+        let time = |id| fs::metadata(PeerConfig::path(id)).unwrap().modified().unwrap();
+        let written = time(ids[0]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        PeerConfig::forget_passwords();
+        assert_eq!(time(ids[0]), written);
+        for id in ids {
+            PeerConfig::remove(id);
         }
     }
 
