@@ -1,7 +1,6 @@
-//! Build-time identity checks. A DeskInvolve build has exactly one flavour and one server key, so
-//! that no built app can be turned into the other flavour or pointed at another server.
+//! Build-time identity checks. A DeskInvolve build has exactly one server key, so that no built app
+//! can be pointed at another server.
 //!
-//! - `DESKINVOLVE_FLAVOUR`: `support` or `team`.
 //! - `DESKINVOLVE_SERVER_KEY`: public key of our server (`id_ed25519.pub`).
 //! - `DESKINVOLVE_UPDATE_KEY`: public half of the offline key that signs the update file.
 //! - `DESKINVOLVE_TEST_KEYS=1`: use the marked dummy keys instead. Refused by release builds.
@@ -13,7 +12,6 @@ pub const DUMMY_SERVER_KEY: &str = "REVTS0lOVk9MVkUtRFVNTVktS0VZLVRFU1RTLU9OTFk=
 pub const DUMMY_UPDATE_KEY: &str = "rI4+0sdhmCLfxdy5JLLNw/CXH1mwB69YZkoFPLdMh1w=";
 
 pub struct Inputs {
-    pub flavour: Option<String>,
     pub server_key: Option<String>,
     pub update_key: Option<String>,
     pub test_keys: bool,
@@ -22,7 +20,6 @@ pub struct Inputs {
 
 #[derive(Debug, PartialEq)]
 pub struct Brand {
-    pub flavour: String,
     pub server_key: String,
     pub update_key: String,
 }
@@ -64,13 +61,6 @@ fn check_key(name: &str, value: Option<String>, dummy: &str, i: &Inputs) -> Resu
 }
 
 pub fn check(i: &Inputs) -> Result<Brand, String> {
-    let flavour = match i.flavour.as_deref() {
-        Some(f @ ("support" | "team")) => f.to_owned(),
-        Some(f) if !f.is_empty() => {
-            return Err(format!("DESKINVOLVE_FLAVOUR is '{f}', expected 'support' or 'team'"))
-        }
-        _ => return Err("DESKINVOLVE_FLAVOUR is not set: use 'support' or 'team'".into()),
-    };
     let server_key = check_key(
         "DESKINVOLVE_SERVER_KEY",
         i.server_key.clone(),
@@ -87,7 +77,6 @@ pub fn check(i: &Inputs) -> Result<Brand, String> {
         return Err("the server key and the update key must differ".into());
     }
     Ok(Brand {
-        flavour,
         server_key,
         update_key,
     })

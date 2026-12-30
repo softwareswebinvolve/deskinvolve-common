@@ -2,10 +2,7 @@
 //! the permanent password while others write. Windows only: that is where replacing a file is not
 //! atomic, and the check of the test folder fits only its paths.
 #![cfg(windows)]
-use hbb_common::{
-    brand,
-    config::{Config, APP_NAME},
-};
+use hbb_common::config::{Config, APP_NAME};
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -58,10 +55,7 @@ fn helper() {
     } else {
         if role == "create" {
             Config::set_id("123456789");
-            assert_eq!(
-                Config::set_permanent_password("a-long-test-password-1"),
-                brand::IS_SUPPORT
-            );
+            assert!(Config::set_permanent_password("a-long-test-password-1"));
         }
         let identity = identity();
         if role == "create" {

@@ -1673,7 +1673,7 @@ impl Config {
             return false;
         }
         if !password.is_empty()
-            && (brand::IS_TEAM || password.chars().count() < brand::MIN_PERMANENT_PASSWORD_LEN)
+            && password.chars().count() < brand::MIN_PERMANENT_PASSWORD_LEN
         {
             log::error!("Refusing a permanent password that is not allowed in this app");
             return false;
@@ -3154,14 +3154,15 @@ fn is_option_can_save(
     true
 }
 
+/// DeskInvolve is one app for both directions: `policy.rs` and the role lock decide at run time.
 #[inline]
 pub const fn is_incoming_only() -> bool {
-    brand::IS_SUPPORT
+    false
 }
 
 #[inline]
 pub const fn is_outgoing_only() -> bool {
-    brand::IS_TEAM
+    false
 }
 
 #[inline]

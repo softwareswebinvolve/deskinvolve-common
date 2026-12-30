@@ -1,41 +1,11 @@
-//! What makes a DeskInvolve build: flavour, names, server and locked settings. Everything here is
+//! What makes a DeskInvolve build: names, server and locked settings. Everything here is
 //! a compile-time constant (see `build_brand.rs`), so neither a file, a command line, a link nor a
 //! remote peer can change it.
 
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flavour {
-    /// Runs on the client's computer. Can only be controlled.
-    Support,
-    /// Runs on our team's computers. Can only control others.
-    Team,
-}
-
-const fn is_support(name: &str) -> bool {
-    // build.rs allows only "support" and "team".
-    name.as_bytes()[0] == b's'
-}
-
-pub const FLAVOUR: Flavour = if is_support(env!("BRAND_FLAVOUR")) {
-    Flavour::Support
-} else {
-    Flavour::Team
-};
-pub const IS_SUPPORT: bool = matches!(FLAVOUR, Flavour::Support);
-pub const IS_TEAM: bool = !IS_SUPPORT;
-
-const fn pick(support: &'static str, team: &'static str) -> &'static str {
-    if IS_SUPPORT {
-        support
-    } else {
-        team
-    }
-}
-
 /// Used unquoted in service, registry, folder and URL names: no spaces.
-pub const APP_NAME: &str = pick("DeskInvolveSupport", "DeskInvolve");
-pub const DISPLAY_NAME: &str = pick("DeskInvolve Support", "DeskInvolve");
+pub const APP_NAME: &str = "DeskInvolve";
 pub const ORG: &str = "com.webinvolve";
 pub const PUBLISHER: &str = "Webinvolve";
 pub const WEBSITE: &str = "https://desk.webinvolve.com";
@@ -46,7 +16,7 @@ pub const SERVER: &str = "connect.webinvolve.com";
 pub const SERVER_KEY: &str = env!("BRAND_SERVER_KEY");
 pub const UPDATE_KEY: &str = env!("BRAND_UPDATE_KEY");
 
-/// Shortest permanent password the Support app stores.
+/// Shortest permanent password the app stores.
 pub const MIN_PERMANENT_PASSWORD_LEN: usize = 16;
 const GENERATED_PASSWORD_LEN: usize = 20;
 
@@ -95,7 +65,6 @@ pub(crate) fn locked_local_settings() -> HashMap<String, String> {
 
 pub(crate) fn hard_settings() -> HashMap<String, String> {
     settings(&[
-        ("conn-type", pick("incoming", "outgoing")),
         // Both need upstream's paid API server.
         ("disable-account", "Y"),
         ("disable-ab", "Y"),
@@ -128,10 +97,9 @@ mod tests {
     const KEY_A: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     const KEY_B: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
 
-    fn inputs(flavour: &str, server: &str, update: &str) -> Inputs {
+    fn inputs(server: &str, update: &str) -> Inputs {
         let some = |s: &str| Some(s.to_owned()).filter(|s| !s.is_empty());
         Inputs {
-            flavour: some(flavour),
             server_key: some(server),
             update_key: some(update),
             test_keys: false,
@@ -140,28 +108,20 @@ mod tests {
     }
 
     #[test]
-    fn build_needs_one_flavour() {
-        assert!(check(&inputs("support", KEY_A, KEY_B)).is_ok());
-        assert!(check(&inputs("team", KEY_A, KEY_B)).is_ok());
-        for bad in ["", "both", "Support", "support,team"] {
-            assert!(check(&inputs(bad, KEY_A, KEY_B)).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn build_refuses_missing_foreign_and_dummy_keys() {
         let rustdesk = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
         let zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         for bad in ["", rustdesk, DUMMY_SERVER_KEY, DUMMY_UPDATE_KEY, zero, "abc", "*"] {
-            assert!(check(&inputs("support", bad, KEY_B)).is_err(), "{bad}");
-            assert!(check(&inputs("support", KEY_A, bad)).is_err(), "{bad}");
+            assert!(check(&inputs(bad, KEY_B)).is_err(), "{bad}");
+            assert!(check(&inputs(KEY_A, bad)).is_err(), "{bad}");
         }
-        assert!(check(&inputs("support", KEY_A, KEY_A)).is_err());
+        assert!(check(&inputs(KEY_A, KEY_A)).is_err());
+        assert!(check(&inputs(KEY_A, KEY_B)).is_ok());
     }
 
     #[test]
     fn dummy_keys_never_reach_a_release() {
-        let mut i = inputs("team", "", "");
+        let mut i = inputs("", "");
         i.test_keys = true;
         assert!(check(&i).is_err());
         i.release = false;
@@ -171,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn server_and_flavour_cannot_be_changed() {
+    fn server_and_directions_cannot_be_changed() {
         let _guard = config::tests::CONFIG_STATE_TEST_LOCK.lock().unwrap();
         assert_eq!(Config::get_rendezvous_servers(), vec![SERVER.to_owned()]);
         for (k, v) in [
@@ -195,13 +155,16 @@ mod tests {
             assert_eq!(Config::get_options()[k], "", "{k}");
             Config::set_options(Default::default());
         }
-        config::HARD_SETTINGS
-            .write()
-            .unwrap()
-            .insert("conn-type".into(), "".into());
+        // One app for both directions, whatever upstream's setting for one-way apps says.
+        for one_way in ["incoming", "outgoing"] {
+            config::HARD_SETTINGS
+                .write()
+                .unwrap()
+                .insert("conn-type".into(), one_way.into());
+            assert!(!config::is_incoming_only() && !config::is_outgoing_only());
+        }
+        config::HARD_SETTINGS.write().unwrap().remove("conn-type");
         *config::EXE_RENDEZVOUS_SERVER.write().unwrap() = "evil.example".into();
-        assert_eq!(config::is_incoming_only(), IS_SUPPORT);
-        assert_eq!(config::is_outgoing_only(), IS_TEAM);
         assert_eq!(Config::get_rendezvous_server(), format!("{SERVER}:21116"));
         assert_eq!(Config::get_rendezvous_servers(), vec![SERVER.to_owned()]);
         config::EXE_RENDEZVOUS_SERVER.write().unwrap().clear();
@@ -245,7 +208,7 @@ mod tests {
         let (a, b) = (generate_permanent_password(), generate_permanent_password());
         assert_ne!(a, b);
         assert!(a.len() >= MIN_PERMANENT_PASSWORD_LEN);
-        assert_eq!(Config::set_permanent_password(&a), IS_SUPPORT);
+        assert!(Config::set_permanent_password(&a));
         assert!(Config::set_permanent_password(""));
     }
 }
